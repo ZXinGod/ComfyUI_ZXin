@@ -75,7 +75,7 @@ python tools/publish.py --version 1.4.0 -m "xxx" --skip-tests
 | 规则 | 原因 |
 | --- | --- |
 | 凭据从 GCM **非交互**读取，必须设 `GCM_INTERACTIVE=never` | 否则弹浏览器登录并挂起 10 分钟 |
-| 代理自动探测 `10808` → `60898` | 60898 对 github **写操作**返回 502，10808 正常 |
+| 代理自动探测 `7897` → `10808` → `60898` | Clash Verge 当前混合端口 7897；60898 对 github **写操作**返回 502 |
 | 上传附件用 `uploads.github.com`，创建 Release 用 `api.github.com` | 用错域名返回 **404**（不是 403），看着像权限问题 |
 | 替换同名附件：**先 DELETE 旧 asset 再 POST** | GitHub 不允许同名覆盖 |
 | 所有网络操作带 3 次重试 | GitHub 下载偶发 HTTP 000（代理抖动） |

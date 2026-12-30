@@ -22,7 +22,8 @@
 --------------------------------
 1. 凭据从 GCM **非交互**读取。必须设 ``GCM_INTERACTIVE=never``，
    否则 GCM 会弹浏览器登录并挂起直到超时（白等 10 分钟）。
-2. 代理自动探测：默认 60898 对 github 写操作返回 502，10808 正常。
+2. 代理自动探测：Clash Verge 当前混合端口 7897（旧配置 10808 正常；
+   默认 60898 对 github 写操作返回 502）。端口变动时可用 --proxy 显式指定。
    脚本会依次探测候选代理，挑第一个能写通的。
 3. **上传附件用 uploads.github.com，创建 Release 用 api.github.com**。
    用错域名上传附件返回的是 404（不是 403），极易误判成「权限不足」。
@@ -46,7 +47,7 @@ PKG_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GCM = r"C:\Program Files\Git\mingw64\bin\git-credential-manager.exe"
 
 DEFAULT_REPO = "ZXinGod/ComfyUI_ZXin"
-PROXY_CANDIDATES = ["http://127.0.0.1:10808", "http://127.0.0.1:60898"]
+PROXY_CANDIDATES = ["http://127.0.0.1:7897", "http://127.0.0.1:10808", "http://127.0.0.1:60898"]
 RETRY = 3
 
 
