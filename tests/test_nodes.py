@@ -128,7 +128,7 @@ def main():
 
         mapping = pkg.NODE_CLASS_MAPPINGS
         display = pkg.NODE_DISPLAY_NAME_MAPPINGS
-        assert len(mapping) == 5, f"节点数量应为 5，实际 {len(mapping)}"
+        assert len(mapping) == 6, f"节点数量应为 6，实际 {len(mapping)}"
 
         for key, cls in mapping.items():
             assert key in display, f"{key} 缺少显示名"
@@ -1114,6 +1114,95 @@ def main():
         print("    目录扫描缓存命中且能正确失效")
 
     check("目录扫描缓存有效性", test_directory_scan_cache)
+
+    # ---------------------------------------------------------- 15. 显存内存释放器
+    print("\n[15] 显存内存释放器")
+
+    def test_release_memory_passthrough():
+        import ComfyUI_ZXin.nodes as N
+
+        node = N.ZXIN_ReleaseMemory()
+        # IMAGE 张量、字符串、列表、None 都能原样穿过
+        img = torch.rand(2, 16, 16, 3)
+        for payload in (img, "文件路径.png", ["a", "b"], None, 42):
+            out, report = node.release(
+                payload, 清理显存=False, 清理内存=False, 清理内存外缓存=False)
+            if isinstance(payload, torch.Tensor):
+                assert torch.equal(out, payload), "IMAGE 张量透传被改动"
+            else:
+                assert out == payload, f"透传数据被改动：{payload!r}"
+            assert isinstance(report, str) and "清理显存" in report, "缺少释放报告"
+        print("    任意类型透传保真，释放报告 JSON 正常")
+
+    check("释放器透传不损失数据", test_release_memory_passthrough)
+
+    def test_release_memory_calls():
+        """显存 / 内存 / 内存外缓存三个开关必须互不串扰。"""
+        import comfy.model_management as mm
+        import ComfyUI_ZXin.nodes as N
+
+        calls = []
+        orig = {
+            "unload_all_models": mm.unload_all_models,
+            "soft_empty_cache": mm.soft_empty_cache,
+            "cleanup_models_gc": mm.cleanup_models_gc,
+            "cleanup_ephemeral_models": mm.cleanup_ephemeral_models,
+            "free_pins": mm.free_pins,
+        }
+        try:
+            mm.unload_all_models = lambda: calls.append("unload")
+            mm.soft_empty_cache = lambda force=False: calls.append("cache")
+            mm.cleanup_models_gc = lambda: calls.append("gc_models")
+            mm.cleanup_ephemeral_models = lambda: calls.append("ephemeral")
+            mm.free_pins = lambda size, **kw: calls.append("pins") or 0
+            node = N.ZXIN_ReleaseMemory()
+
+            # 只开显存
+            _, r = node.release("x", 清理显存=True, 清理内存=False, 清理内存外缓存=False)
+            assert calls == ["unload", "cache"], f"只开显存时调用错误：{calls}"
+            assert "已执行" in json.loads(r)["清理显存"]
+            assert json.loads(r)["清理内存"] == "跳过"
+            assert json.loads(r)["清理内存外缓存"] == "跳过"
+
+            # 只开内存
+            calls.clear()
+            node.release("x", 清理显存=False, 清理内存=True, 清理内存外缓存=False)
+            assert calls == ["gc_models"], f"只开内存时调用错误：{calls}"
+
+            # 只开内存外缓存
+            calls.clear()
+            node.release("x", 清理显存=False, 清理内存=False, 清理内存外缓存=True)
+            assert calls == ["pins", "ephemeral"], f"只开内存外缓存时调用错误：{calls}"
+
+            # 三个全开
+            calls.clear()
+            node.release("x", 清理显存=True, 清理内存=True, 清理内存外缓存=True)
+            assert set(calls) == {"unload", "cache", "gc_models", "pins", "ephemeral"}, \
+                f"全开时调用不完整：{calls}"
+        finally:
+            for k, v in orig.items():
+                setattr(mm, k, v)
+        print("    显存 / 内存 / 内存外缓存三开关独立生效，互不串扰")
+
+    check("释放器三开关独立生效", test_release_memory_calls)
+
+    def test_release_memory_engine_contract():
+        """用真实引擎的 validate_node_input 验证 '*' Any 口能接 IMAGE / STRING 并喂给 SaveImage。"""
+        from comfy_execution.validation import validate_node_input
+        import ComfyUI_ZXin.nodes as N
+
+        cls = N.ZXIN_ReleaseMemory
+        assert cls.INPUT_TYPES()["required"]["透传数据"][0] == "*"
+        assert cls.RETURN_TYPES[0] == "*"
+        assert not getattr(cls, "OUTPUT_IS_LIST", (False,))[0], "透传口不能开 OUTPUT_IS_LIST，否则会被拆散"
+        # 上游任意类型 → 释放器
+        for upstream in ("IMAGE", "STRING", "LATENT", "MASK"):
+            assert validate_node_input(upstream, "*"), f"释放器应能接收 {upstream}"
+        # 释放器输出 → 下游标准节点（SaveImage 要 IMAGE）
+        assert validate_node_input("*", "IMAGE"), "释放器输出应能接 SaveImage 的 IMAGE 输入"
+        print("    真实引擎类型校验：任意上游 → 释放器 → SaveImage 均合法")
+
+    check("释放器与真实引擎类型契约", test_release_memory_engine_contract)
 
     # ---------------------------------------------------------- 汇总
     print("\n" + "=" * 68)

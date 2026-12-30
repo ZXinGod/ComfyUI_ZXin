@@ -1,11 +1,12 @@
 """ComfyUI_ZXin —— 图像批处理与分发节点集。
 
-5 个节点，覆盖一条完整链路：
+6 个节点，覆盖一条完整链路：
 1. 批量图像加载器   目录扫描 → 图片列表（保留原始尺寸）+ 文件夹预览
 2. 批次分发器       每批 N 张 → 批次列表，驱动下游自动逐批执行（只按一次运行）
 3. 并行分发器       图片轮流分到 N 个分支（输出端口随分支数自动增减）
 4. 批量保存器       逐张落盘 + PNG 元数据
 5. 批量角标标注器   给每张图叠加编号/文件名角标
+6. 显存内存释放器   保存前释放模型与缓存，数据原样透传
 
 关于「一批里有不同尺寸的图」
     ComfyUI 的 IMAGE 是 [批次,高,宽,通道] 张量，一个端口一次只能收一个张量，
@@ -22,6 +23,7 @@
 所有参数名、输出名、提示语均为中文，直接显示在 ComfyUI 编辑界面。
 """
 
+import gc
 import os
 import re
 
@@ -1023,3 +1025,154 @@ class ZXIN_BatchImageAnnotator:
             out.append(pil_to_tensor(pil, tensor.device, tensor.dtype))
 
         return (out,)
+
+
+# =====================================================================
+# 6. 显存内存释放器
+# =====================================================================
+class ZXIN_ReleaseMemory:
+    """工作流收尾节点：在保存节点之前释放模型显存与缓存，数据原样透传。
+
+    为什么需要「透传」而不是独立的无输入节点？
+        ComfyUI 只执行能到达输出节点（如 SaveImage）的链路上的节点。
+        一个没有输出连线的「释放节点」根本不会被调度；
+        把上游数据从它这里过一道再连给保存节点，就能精确锁定
+        「模型已用完 → 释放 → 保存」的执行顺序。
+
+    为什么释放不会破坏待保存的图像？
+        unload_all_models() 只卸载 ComfyUI 登记的 ModelPatcher；
+        soft_empty_cache() 只归还 PyTorch 缓存分配器里【没有引用】的显存块；
+        gc.collect() 不会回收仍被本函数参数持有的透传数据。
+        三者都不碰当前输入张量，所以保存节点拿到的图像完全不变。
+    """
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "透传数据": ("*", {
+                    "tooltip": "接上游最后一层输出（如 VAE 解码后的图片），再连到下游保存节点。"
+                               "任意类型都可直接穿过，原样返回。",
+                }),
+            },
+            "optional": {
+                "清理显存": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": "卸载 ComfyUI 已加载的全部模型，并调用 torch.cuda.empty_cache() "
+                               "归还空闲显存块；不影响正在使用的张量。",
+                }),
+                "清理内存": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": "执行 gc.collect() + cleanup_models_gc()，回收 Python 侧"
+                               "临时对象与循环引用。",
+                }),
+                "清理内存外缓存": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": "释放 ComfyUI 常规内存管理之外的固定内存(pin memory)池与"
+                               "临时/卸载模型状态（free_pins + cleanup_ephemeral_models）。",
+                }),
+            },
+        }
+
+    RETURN_TYPES = ("*", "STRING")
+    RETURN_NAMES = ("透传数据", "释放报告")
+    FUNCTION = "release"
+    CATEGORY = CATEGORY
+    DESCRIPTION = "工作流收尾释放：显存 / 内存 / 内存外缓存各自独立开关，数据原样透传（不损失图像）。"
+    SEARCH_ALIASES = ["free memory vram", "release vram unload models", "释放显存", "清理内存", "卸载模型", "收尾释放"]
+
+    @staticmethod
+    def _snapshot():
+        """采集释放前后的显存/内存/模型数快照，便于直观看到释放效果。"""
+        vram_free, vram_total = 0.0, 0.0
+        if torch.cuda.is_available():
+            try:
+                free_b, total_b = torch.cuda.mem_get_info()
+                vram_free, vram_total = free_b / (1024.0 ** 2), total_b / (1024.0 ** 2)
+            except Exception:
+                pass
+        loaded = 0
+        try:
+            import comfy.model_management as mm
+            loaded = len(getattr(mm, "current_loaded_models", []))
+        except Exception:
+            pass
+        return {
+            "vram_free_mb": round(vram_free, 1),
+            "vram_total_mb": round(vram_total, 1),
+            "ram_free_mb": round(float(available_memory_mb()), 1),
+            "loaded_models": loaded,
+        }
+
+    def release(self, 透传数据, 清理显存=True, 清理内存=True, 清理内存外缓存=True):
+        # 透传数据在整个函数执行期间被参数持有，释放过程绝不会回收它
+        before = self._snapshot()
+        report, warnings = {}, []
+
+        try:
+            import comfy.model_management as mm
+        except Exception as e:
+            mm = None
+            warnings.append(f"无法导入 comfy.model_management：{e}")
+
+        # ① 显存：卸载模型权重 + 清空 CUDA 缓存分配器
+        if 清理显存:
+            try:
+                if mm is not None:
+                    mm.unload_all_models()
+                    mm.soft_empty_cache()
+                report["清理显存"] = "已执行"
+            except Exception as e:
+                report["清理显存"] = "失败"
+                warnings.append(f"清理显存失败：{e}")
+        else:
+            report["清理显存"] = "跳过"
+
+        # ② 内存：回收 Python 侧对象与循环引用
+        if 清理内存:
+            try:
+                gc.collect()
+                if mm is not None and hasattr(mm, "cleanup_models_gc"):
+                    mm.cleanup_models_gc()
+                report["清理内存"] = "已执行"
+            except Exception as e:
+                report["清理内存"] = "失败"
+                warnings.append(f"清理内存失败：{e}")
+        else:
+            report["清理内存"] = "跳过"
+
+        # ③ 内存外缓存：固定内存池 + 临时/卸载模型状态
+        if 清理内存外缓存:
+            try:
+                freed = 0
+                if mm is not None:
+                    try:
+                        freed = mm.free_pins(1e30)
+                    except Exception:
+                        pass
+                    if hasattr(mm, "cleanup_ephemeral_models"):
+                        mm.cleanup_ephemeral_models()
+                freed_mb = round(float(freed or 0) / (1024.0 ** 2), 1)
+                report["清理内存外缓存"] = f"已执行（释放固定内存 {freed_mb} MB）"
+            except Exception as e:
+                report["清理内存外缓存"] = "失败"
+                warnings.append(f"清理内存外缓存失败：{e}")
+        else:
+            report["清理内存外缓存"] = "跳过"
+
+        after = self._snapshot()
+        vram_gain = round(after["vram_free_mb"] - before["vram_free_mb"], 1)
+        ram_gain = round(after["ram_free_mb"] - before["ram_free_mb"], 1)
+        report["模型数"] = f"{before['loaded_models']} → {after['loaded_models']}"
+        report["显存可用"] = f"{before['vram_free_mb']} → {after['vram_free_mb']} MB（+{vram_gain} MB）"
+        report["内存可用"] = f"{before['ram_free_mb']} → {after['ram_free_mb']} MB（+{ram_gain} MB）"
+        if warnings:
+            report["警告"] = warnings
+
+        try:
+            from server import PromptServer
+            PromptServer.instance.send_sync("zxin.memory_released", report)
+        except Exception:
+            pass
+
+        return (透传数据, safe_json(report))
